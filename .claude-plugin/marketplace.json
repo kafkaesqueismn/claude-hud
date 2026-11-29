@@ -1,0 +1,6 @@
+{
+  "name": "claude-hud",
+  "description": "Dark terminal HUD for Claude Code",
+  "owner": { "name": "kafkaesqueismn" },
+  "plugins": [{ "name": "hud", "source": "./" }]
+}

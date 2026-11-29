@@ -1,0 +1,1 @@
+{ "name": "hud", "version": "0.1.0", "description": "Dark terminal HUD pane: vitals, commands, agenda and second-brain vault on one screen", "author": { "name": "kafkaesqueismn" }, "license": "MIT", "types": "./types/index.d.ts" }
