@@ -1,14 +1,16 @@
 import { atom, read, update } from 'claude-code'
 import type { Register } from 'claude-code'
 
-import type { Cmd, Task, Vault, Vitals } from '../types'
+import type { Cmd, Mind, Task, Vault, Vitals } from '../types'
 
 const PANE = 'hud'
 const TITLE = '▌HUD'
 const VAULT_DIR = 'second-brain'
 
 const vitalsA = atom({ plugin: 'hud', key: 'vitals' } as const, null, { shape: 'vitals-1' })
-const cmdsA = atom({ plugin: 'hud', key: 'cmds' } as const, [], { shape: 'cmds-1' })
+const cmdsA = atom({ plugin: 'hud', key: 'cmds' } as const, [], { shape: 'cmds-2' })
+const IDLE: Mind = { phase: 'idle', why: '', whyFrom: '', what: '', how: '', tool: '', step: 0, model: '', effort: '', at: 0 }
+const mindA = atom({ plugin: 'hud', key: 'mind' } as const, IDLE, { shape: 'mind-1' })
 const promptA = atom({ plugin: 'hud', key: 'prompt' } as const, '', { shape: 'prompt-1' })
 const agendaA = atom({ plugin: 'hud', key: 'agenda' } as const, [], { shape: 'agenda-1' })
 const vaultA = atom({ plugin: 'hud', key: 'vault' } as const, null, { shape: 'vault-1' })
@@ -56,6 +58,37 @@ function label(e: Record<string, unknown>): string {
     case 'WebSearch': return pick('query') ?? ''
     default: return pick('description', 'action', 'query', 'path', 'url') ?? ''
   }
+}
+
+function how(e: Record<string, unknown>): string {
+  const s = (k: string) => (typeof e[k] === 'string' ? (e[k] as string) : '')
+  const n = (k: string) => (typeof e[k] === 'string' ? (e[k] as string).split('\n').length : 0)
+  const t = String(e.tool ?? '')
+  switch (t) {
+    case 'Bash': return `$ ${s('command')}`
+    case 'Read': return `read ${s('file_path')}${e.offset ? ` @${e.offset}` : ''}`
+    case 'Edit': return `edit ${s('file_path')}  −${n('old_string')} +${n('new_string')} lines${e.replace_all ? ' (all)' : ''}`
+    case 'Write': return `write ${s('file_path')}  ${n('content')} lines`
+    case 'Grep': return `grep /${s('pattern')}/ ${s('path') || '.'}${s('glob') ? ' ' + s('glob') : ''}`
+    case 'Glob': return `glob ${s('pattern')} ${s('path')}`
+    case 'Agent': return `spawn ${s('subagent_type') || 'agent'}: ${s('prompt')}`
+    case 'Skill': return `skill ${s('skill')} ${s('args')}`
+    case 'WebFetch': return `fetch ${s('url')}`
+    case 'WebSearch': return `search "${s('query')}"`
+    default: {
+      const { tool: _t, tool_use_id: _i, ...rest } = e as any
+      try { return `${t.replace(/^mcp__/, '')} ${JSON.stringify(rest)}` } catch { return t }
+    }
+  }
+}
+
+// newest reasoning, trimmed to start on a sentence boundary
+function tail(txt: string, n = 700): string {
+  const t = txt.replace(/\s+/g, ' ').trim()
+  if (t.length <= n) return t
+  const cut = t.slice(-n)
+  const b = cut.search(/[.!?:]\s+[A-Z(`]/)
+  return '…' + (b >= 0 && b < n / 3 ? cut.slice(b + 1).trimStart() : cut)
 }
 
 async function sh($: any, argv: string[]): Promise<string> {
@@ -235,29 +268,56 @@ export const register: Register = on => {
 
   on('prompt.submit', async ($, e, next) => {
     if (e.text && !e.text.startsWith('/')) await update($, promptA, () => e.text)
-    return next(e)
+    const r = await next(e)
+    return r
+  })
+
+  on('turn.step', async function* ($, e, next) {
+    let think = '', say = '', last = 0
+    const base = { step: e.index, model: e.model, effort: e.effort === undefined ? '' : String(e.effort), at: Date.now() }
+    await update($, mindA, (m): Mind => ({ ...m, ...base, phase: 'thinking', what: e.index === 0 ? 'reading your prompt' : 'reading tool results', how: `${e.messageCount} messages in context` }))
+    const push = async (patch: Partial<Mind>, force = false) => {
+      const now = Date.now()
+      if (!force && now - last < 350) return
+      last = now
+      const why = say.trim().length > 20 ? tail(say) : tail(think)
+      const whyFrom: Mind['whyFrom'] = say.trim().length > 20 ? 'text' : think ? 'thinking' : ''
+      await update($, mindA, (m): Mind => ({ ...m, ...patch, ...(why ? { why, whyFrom } : {}) }))
+    }
+    for await (const c of next(e)) {
+      if (c.kind === 'thinking') { think += c.text; await push({ phase: 'thinking' }) }
+      else if (c.kind === 'text') { say += c.text; await push({ phase: 'writing', what: 'writing to you', how: '' }) }
+      else if (c.kind === 'tool') { await push({ phase: 'acting', tool: c.name, what: `preparing ${c.name}`, how: '…' }, true) }
+      yield c
+    }
+    await push({}, true)
   })
 
   on('tool.call', async ($, e, next) => {
-    const c: Cmd = { id: e.tool_use_id, tool: e.tool, label: label(e as any), ok: null, at: Date.now(), ms: 0 }
+    const m0 = await read($, mindA)
+    await update($, mindA, (m): Mind => ({ ...m, phase: 'acting', tool: e.tool, what: label(e as any) || e.tool, how: how(e as any), at: Date.now() }))
+    const c: Cmd = { id: e.tool_use_id, tool: e.tool, label: label(e as any), ok: null, at: Date.now(), ms: 0, why: m0.why }
     await update($, cmdsA, l => [...l, c].slice(-60))
     const r = await next(e)
     const ok = !('deny' in r && r.deny) && !r.isError
     await update($, cmdsA, l => l.map(x => (x.id === c.id ? { ...x, ok, ms: Date.now() - x.at } : x)))
+    await update($, mindA, (m): Mind => (m.how === how(e as any) ? { ...m, phase: 'waiting', what: `${ok ? 'done' : 'failed'}: ${m.what}` } : m))
     return r
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Text } = $.ui.resolve(e)
-    const [v, cmds, prompt, agenda, vault] = await Promise.all([
-      read($, vitalsA), read($, cmdsA), read($, promptA), read($, agendaA), read($, vaultA),
+    const [v, cmds, prompt, agenda, vault, mind] = await Promise.all([
+      read($, vitalsA), read($, cmdsA), read($, promptA), read($, agendaA), read($, vaultA), read($, mindA),
     ])
     const W = e.props.bodyColumns || e.viewport?.columns || 80
     const H = Math.max(16, (e.viewport?.rows ?? 40) - 2)
     const wide = W >= 96
     const colW = wide ? Math.floor((W - 1) / 2) : W
     const inner = colW - 4
-    const secH = wide ? Math.floor((H - 2) / 2) : Math.floor((H - 2) / 4)
+    const nowH = Math.max(7, Math.min(12, Math.floor(H * 0.32)))
+    const avail = H - 1 - nowH
+    const secH = Math.max(5, wide ? Math.floor(avail / 2) : Math.floor(avail / 4))
     const body = Math.max(3, secH - 3)
 
     const Sec = (p: { title: string; tag?: string; children: any }) => (
@@ -351,6 +411,38 @@ export const register: Register = on => {
       for (const r of vault.recent.slice(0, room)) vlrows.push(<Text color={C.fg}>{one(r, inner)}</Text>)
     }
 
+    // ── NOW: what / how / why
+    const PH: Record<string, string> = { idle: C.dim, thinking: C.mag, writing: C.cyan, acting: C.amber, waiting: C.acc }
+    const stale = mind.phase !== 'idle' && Date.now() - mind.at > 120000
+    const ph = stale ? 'idle' : mind.phase
+    const ni = W - 4
+    const whyLines = Math.max(1, nowH - 5)
+    const nowSec = (
+      <Box flexDirection="column" width={W} height={nowH} borderStyle="round" borderColor={PH[ph] ?? C.rule} paddingX={1} overflow="hidden">
+        <Box flexDirection="row" justifyContent="space-between">
+          <Text color={PH[ph] ?? C.acc} bold>{`▍NOW · ${ph.toUpperCase()}${ph === 'thinking' || ph === 'acting' ? ' ◌' : ''}`}</Text>
+          <Text color={C.dim}>{mind.model ? `step ${mind.step + 1} · ${mind.model}${mind.effort ? ` · effort ${mind.effort}` : ''}` : ''}</Text>
+        </Box>
+        <Box flexDirection="row">
+          <Text color={C.dim}>{'WHAT  '}</Text>
+          <Text color={C.fg} bold>{one(mind.what || 'nothing — waiting for you', ni - 6)}</Text>
+        </Box>
+        <Box flexDirection="row">
+          <Text color={C.dim}>{'HOW   '}</Text>
+          <Text color={C.amber}>{one(mind.how || (mind.tool ? mind.tool : '—'), ni - 6)}</Text>
+        </Box>
+        <Box flexDirection="row">
+          <Text color={C.dim}>{'WHY   '}</Text>
+          <Box flexDirection="column" width={ni - 6} height={whyLines} overflow="hidden" justifyContent="flex-end">
+            <Text color={mind.whyFrom === 'thinking' ? C.mag : C.fg} italic={mind.whyFrom === 'thinking'}>
+              {mind.why ? one(mind.why, (ni - 6) * whyLines - 4) : '—'}
+            </Text>
+          </Box>
+        </Box>
+        <Text color={C.dim}>{mind.whyFrom ? `      ↳ from my ${mind.whyFrom === 'thinking' ? 'thinking' : 'reply text'}` : ''}</Text>
+      </Box>
+    )
+
     const now = new Date()
     const clock = `${now.toISOString().slice(0, 10)} ${hhmm(now.getTime())}`
     const head = (
@@ -367,11 +459,12 @@ export const register: Register = on => {
     return wide ? (
       <Box flexDirection="column">
         {head}
+        {nowSec}
         <Box flexDirection="row" gap={1}>{s1}{s2}</Box>
         <Box flexDirection="row" gap={1}>{s3}{s4}</Box>
       </Box>
     ) : (
-      <Box flexDirection="column">{head}{s1}{s2}{s3}{s4}</Box>
+      <Box flexDirection="column">{head}{nowSec}{s1}{s2}{s3}{s4}</Box>
     )
   })
 }

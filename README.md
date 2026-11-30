@@ -1,6 +1,6 @@
 # claude-hud
 
-A dark, terminal-style HUD for [Claude Code](https://claude.com/claude-code): one pane beside the chat with four live quadrants.
+A dark, terminal-style HUD for [Claude Code](https://claude.com/claude-code): one pane beside the chat: a live NOW panel and four quadrants.
 
 ```
 ■ CLAUDE//HUD                                   SECURE  2026-11-29 14:02
@@ -13,6 +13,7 @@ A dark, terminal-style HUD for [Claude Code](https://claude.com/claude-code): on
 │  1 □ ship the hud    12-01 │ │ Sessions 19 · Projects 12 … │
 ```
 
+- **NOW** — full-width panel on top: WHAT Claude is doing, HOW (the exact tool call: `$ command`, `edit file −a +b lines`, `grep /pattern/`…) and WHY (the reply text for that step, or its thinking when there is no text), live, coloured by phase: thinking, writing, acting, done.
 - **VITALS** — CPU, memory, disk, swap, Claude context window %, rate limits, Mullvad VPN state, battery, model / turns / cost, uptime (every 3 s).
 - **COMMAND** — your last prompt and every tool call Claude makes, live: ◌ running, ✓ ok, ✗ failed, with durations.
 - **AGENDA** — open `- [ ]` tasks from `~/second-brain/Agenda.md`; a trailing `YYYY-MM-DD` (or `📅 YYYY-MM-DD`) is the due date, red when overdue, amber today.
